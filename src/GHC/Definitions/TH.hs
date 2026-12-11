@@ -284,7 +284,11 @@ lookupModule mn = do
     GHC.Found _ md → return md
     _              → do
       GHC.tcPluginTrace "[ghc-definitions-th]" (GHC.text ("Could not locate module " ++ mn))
-      error "lookupModule: failed"
+      error ("lookupModule: failed for " ++ mn ++ ": " ++ case result of
+        GHC.FoundMultiple modules → "ambiguous module: " ++ show (map (GHC.moduleName . fst) modules)
+        GHC.NoPackage _           → "package not found"
+        GHC.NotFound {}           → "module not found"
+        GHC.Found {}              → "unexpected lookup result")
 
 #if MIN_VERSION_ghc(9,3,0)
 noPkgQual ∷ GHC.PkgQual
