@@ -12,7 +12,7 @@ module GHC.Definitions.TH (
 
 import Data.Char       (toLower)
 import Data.Constraint (Dict (..))
-import Data.Maybe      (fromJust, fromMaybe)
+import Data.Maybe      (fromMaybe)
 
 import Language.Haskell.TH.Lib    (appE, bang, bangType, bindS, clause, conT,
                                    cxt, dataD, doE, explBidir, fieldExp,
@@ -70,6 +70,25 @@ autoConfig name = Config
 defaultConfig ∷ Config
 defaultConfig = autoConfig "Definitions"
 
+data DefinitionKind
+  = DefinitionClass
+  | DefinitionVar
+  | DefinitionTyCon
+  | DefinitionDataCon
+  deriving Eq
+
+kindOf ∷ Info → DefinitionKind
+kindOf info = case info of
+  ClassI {}     → DefinitionClass
+  ClassOpI {}   → DefinitionVar
+  TyConI {}     → DefinitionTyCon
+  FamilyI {}    → DefinitionTyCon
+  PrimTyConI {} → DefinitionTyCon
+  DataConI {}   → DefinitionDataCon
+  VarI {}       → DefinitionVar
+  PatSynI {}    → error "Don't know what to do with pattern synonyms yet..."
+  TyVarI {}     → error "Unexpected type variable name"
+
 -- | Given a list of names @names@, @makeDefinitions@ constructs the following:
 --
 -- 1. A constraint @Definitions@.
@@ -91,128 +110,102 @@ makeDefinitionsWithConfig
       , functionName   = (mkName → functionN)
       , operatorTable  = opTable
       }
-    names =
-  mkConstraintTy +:
-  mkRecordTy     +:
-  mkFunction     +++
-  concatMapM mkAccessor names
+    names = do
+  defs ← traverse (\name → (,) name <$> getKind name) names
+  concat <$> sequence
+    [ mkConstraintTy
+    , mkRecordTy defs
+    , mkFunction defs
+    , concat <$> traverse mkAccessor defs
+    ]
  where
-  concatMapM ∷ Monad m ⇒ (a → m [b]) → [a] → m [b]
-  concatMapM f = fmap concat . traverse f
+  getKind ∷ Quasi m ⇒ Name → m DefinitionKind
+  getKind name = kindOf <$> qReify name
 
-  mkConstraintTy ∷  Q Dec
-  mkConstraintTy = tySynD constraintN [] (implicitParamT implicitN (conT recordN))
+  mkConstraintTy ∷ Q [Dec]
+  mkConstraintTy = pure <$> tySynD constraintN [] (implicitParamT implicitN (conT recordN))
 
-  mkRecordTy ∷ Q Dec
-  mkRecordTy = dataD (cxt []) recordN [] Nothing [recC recordN (map mkField names)] []
+  mkRecordTy ∷ [(Name, DefinitionKind)] → Q [Dec]
+  mkRecordTy defs = pure <$> dataD (cxt []) recordN [] Nothing [recC recordN (map mkField defs)] []
 
-  mkFieldName ∷ Name → Q Name
-  mkFieldName = fmap (mkName . ("_" ++) . nameBase) . mkAccessorName
+  accessorSuffix ∷ DefinitionKind → String
+  accessorSuffix kind = case kind of
+    DefinitionClass   → "Class"
+    DefinitionVar     → "Var"
+    DefinitionTyCon   → "TyCon"
+    DefinitionDataCon → "DataCon"
 
-  mkFieldName' ∷ Name → Q Name
-  mkFieldName' = fmap (mkName . ("__" ++) . nameBase) . mkAccessorName
+  accessorName ∷ DefinitionKind → Name → Name
+  accessorName kind name =
+    mkName . lower $ alphaNumNameBase name ++ accessorSuffix kind
 
-  mkField ∷ Name → Q VarBangType
-  mkField name = do
-    name' ← mkFieldName name
-    varBangType name' (bangType
-      (bang noSourceUnpackedness noSourceStrictness)
-      (mkFieldType name))
+  fieldName ∷ String → DefinitionKind → Name → Name
+  fieldName prefix kind name =
+    mkName (prefix ++ nameBase (accessorName kind name))
 
-  mkFieldType ∷ Name → Q Type
-  mkFieldType name = do
-    info ← qReify name
-    case info of
-      ClassI {}     → [t|GHC.Class|]
-      ClassOpI {}   → [t|GHC.Var|]
-      TyConI {}     → [t|GHC.TyCon|]
-      FamilyI {}    → [t|GHC.TyCon|]
-      PrimTyConI {} → [t|GHC.TyCon|]
-      DataConI {}   → [t|GHC.DataCon|]
-      VarI {}       → [t|GHC.Var|]
-      PatSynI {}    → error "Don't know what to do with pattern synonyms yet..."
-      TyVarI {}     → error "Unexpected type variable name"
+  mkField ∷ (Name, DefinitionKind) → Q VarBangType
+  mkField (name, kind) =
+    varBangType
+      (fieldName "_" kind name)
+      (bangType
+        (bang noSourceUnpackedness noSourceStrictness)
+        (mkFieldType kind))
 
-  mkFunction ∷ Q [Dec]
-  mkFunction = sequence
+  mkFieldType ∷ DefinitionKind → Q Type
+  mkFieldType kind = case kind of
+    DefinitionClass   → [t|GHC.Class|]
+    DefinitionVar     → [t|GHC.Var|]
+    DefinitionTyCon   → [t|GHC.TyCon|]
+    DefinitionDataCon → [t|GHC.DataCon|]
+
+  mkFunction ∷ [(Name, DefinitionKind)] → Q [Dec]
+  mkFunction defs = sequence
     [ sigD functionN [t| GHC.TcPluginM (Dict $(conT constraintN)) |]
     , funD functionN [clause []
         (normalB (doE
-          ( map mkFunctionStmt names ++
-          [ letS [implicitParamBindD implicitN (recConE recordN (map mkRecordExp names))]
-          , noBindS [e|return Dict|]
+          ( map mkFunctionStmt defs ++
+          [ letS [implicitParamBindD implicitN (recConE recordN (map mkRecordExp defs))]
+          , noBindS [e|pure Dict|]
           ] )))
         []]
     ]
 
-  mkFunctionStmt ∷ Name → Q Stmt
-  mkFunctionStmt name = do
-    name' ← mkFieldName' name
-    bindS (varP name') (mkFunctionExp name)
+  mkFunctionStmt ∷ (Name, DefinitionKind) → Q Stmt
+  mkFunctionStmt (name, kind) =
+    bindS (varP (fieldName "__" kind name)) (mkFunctionExp kind name)
 
-  mkFunctionExp ∷ Name → Q Exp
-  mkFunctionExp name = do
-    let md = lift (fromJust (nameModule name))
+  mkFunctionExp ∷ DefinitionKind → Name → Q Exp
+  mkFunctionExp kind name =
+    let md = maybe (error "mkFunctionExp: expected a top-level name") lift (nameModule name)
         on = lift (alphaNumNameBase name)
-    info ← qReify name
-    case info of
-      ClassI {}     → [e|lookupClass   $md $on|]
-      ClassOpI {}   → [e|lookupVar     $md $on|]
-      TyConI {}     → [e|lookupTyCon   $md $on|]
-      FamilyI {}    → [e|lookupTyCon   $md $on|]
-      PrimTyConI {} → [e|lookupTyCon   $md $on|]
-      DataConI {}   → [e|lookupDataCon $md $on|]
-      VarI {}       → [e|lookupVar     $md $on|]
-      PatSynI {}    → error "Don't know what to do with pattern synonyms yet..."
-      TyVarI {}     → error "Unexpeced type variable name"
+    in case kind of
+      DefinitionClass   → [e|lookupClass   $md $on|]
+      DefinitionVar     → [e|lookupVar     $md $on|]
+      DefinitionTyCon   → [e|lookupTyCon   $md $on|]
+      DefinitionDataCon → [e|lookupDataCon $md $on|]
 
-  mkRecordExp ∷ Name → Q (Name, Exp)
-  mkRecordExp name = do
-    name'  ← mkFieldName  name
-    name'' ← mkFieldName' name
-    fieldExp name' (varE name'')
+  mkRecordExp ∷ (Name, DefinitionKind) → Q (Name, Exp)
+  mkRecordExp (name, kind) =
+    fieldExp (fieldName "_" kind name) (varE (fieldName "__" kind name))
 
-  mkAccessor ∷ Name → Q [Dec]
-  mkAccessor name = do
-    acc     ← mkAccessorName name
-    promote ← isDataCon      name
-    name'   ← mkFieldName    name
-    let defaultDefs =
-          [ sigD acc [t| $(conT constraintN) ⇒ $(mkFieldType name) |]
+  mkAccessor ∷ (Name, DefinitionKind) → Q [Dec]
+  mkAccessor (name, kind) = do
+    let acc = accessorName kind name
+        defaultDefs =
+          [ sigD acc [t| $(conT constraintN) ⇒ $(mkFieldType kind) |]
           , funD acc [clause []
               (normalB
-                (appE (varE name') (implicitParamVarE implicitN)))
+                (appE (varE (fieldName "_" kind name)) (implicitParamVarE implicitN)))
               []]
           ]
         promotedDefs =
           [ sigD (mkPromotedAccessorName name) [t| $(conT constraintN) ⇒ GHC.TyCon |]
           , funD (mkPromotedAccessorName name) [clause [] (normalB [e| GHC.promoteDataCon $(varE acc)|]) []]
           ]
-    sequence (defaultDefs ++ (if promote then promotedDefs else []))
-
-  mkAccessorName ∷ Quasi m ⇒ Name → m Name
-  mkAccessorName name = do
-    info ← qReify name
-    return . mkName . lower $ case info of
-      ClassI {}     → alphaNumNameBase name ++ "Class"
-      ClassOpI {}   → alphaNumNameBase name ++ "Var"
-      TyConI {}     → alphaNumNameBase name ++ "TyCon"
-      FamilyI {}    → alphaNumNameBase name ++ "TyCon"
-      PrimTyConI {} → alphaNumNameBase name ++ "TyCon"
-      DataConI {}   → alphaNumNameBase name ++ "DataCon"
-      VarI {}       → alphaNumNameBase name ++ "Var"
-      PatSynI {}    → error "Don't know what to do with pattern synonyms yet..."
-      TyVarI {}     → error "Unexpected type variable name"
+    sequence (defaultDefs ++ (if kind == DefinitionDataCon then promotedDefs else []))
 
   mkPromotedAccessorName ∷ Name → Name
   mkPromotedAccessorName name = mkName ("promoted" ++ alphaNumNameBase name ++ "TyCon")
-
-  isDataCon ∷ Quasi m ⇒ Name → m Bool
-  isDataCon name = do
-    info ← qReify name
-    case info of
-      DataConI {} → return True
-      _           → return False
 
   alphaNumNameBase ∷ Name → String
   alphaNumNameBase = concatMap (\c → fromMaybe [c] (lookup c opTable)) . nameBase
@@ -281,14 +274,14 @@ lookupModule ∷ String → GHC.TcPluginM GHC.Module
 lookupModule mn = do
   result ← GHC.findImportedModule (GHC.mkModuleName mn) noPkgQual
   case result of
-    GHC.Found _ md → return md
-    _              → do
-      GHC.tcPluginTrace "[ghc-definitions-th]" (GHC.text ("Could not locate module " ++ mn))
-      error ("lookupModule: failed for " ++ mn ++ ": " ++ case result of
-        GHC.FoundMultiple modules → "ambiguous module: " ++ show (map (GHC.moduleName . fst) modules)
-        GHC.NoPackage _           → "package not found"
-        GHC.NotFound {}           → "module not found"
-        GHC.Found {}              → "unexpected lookup result")
+    GHC.Found _ md → pure md
+    GHC.FoundMultiple modules → failWith ("ambiguous module: " ++ show (map (GHC.moduleName . fst) modules))
+    GHC.NoPackage _           → failWith "package not found"
+    GHC.NotFound {}           → failWith "module not found"
+ where
+  failWith reason = do
+    GHC.tcPluginTrace "[ghc-definitions-th]" (GHC.text ("Could not locate module " ++ mn))
+    error ("lookupModule: failed for " ++ mn ++ ": " ++ reason)
 
 #if MIN_VERSION_ghc(9,3,0)
 noPkgQual ∷ GHC.PkgQual
@@ -301,11 +294,3 @@ noPkgQual = Nothing
 lower ∷ String → String
 lower ""     = ""
 lower (x:xs) = toLower x : xs
-
-infixr +:, +++
-
-(+:) ∷ Applicative m ⇒ m a → m [a] → m [a]
-x +: xs = (:) <$> x <*> xs
-
-(+++) ∷ Applicative m ⇒ m [a] → m [a] → m [a]
-xs +++ ys = (++) <$> xs <*> ys
